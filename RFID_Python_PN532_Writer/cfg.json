@@ -1,6 +1,6 @@
 {
     "rooms": {
-        "SR_CLASSIC": {
+        "SR_CLASSIC_FingerScanner": {
             "protocol": 0,
             "blockaddress": 4,
             "items": {
@@ -37,14 +37,14 @@
                 "PA": "PA"
             }
         },
-        "HF": {
+        "BD": {
             "protocol": 0,
             "blockaddress": 1,
             "items": {
-                "VR": "VR"
+                "SD": "SD"
             }
         },
-        "POD": {
+        "POD_NTAG_obsolete?": {
             "protocol": 4,
             "blockaddress": 4,
             "tag": "ntag",
@@ -70,7 +70,7 @@
                 "airlock": "GF"
             }
         },
-        "SR_NTAG": {
+        "SR_NTAG_PoistonScanner": {
             "protocol": 4,
             "blockaddress": 4,
             "tag": "ntag",
