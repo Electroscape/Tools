@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=USB Stick Preparation
+Comment=Format and name USB sticks for the game
+Exec=python3 /home/2cp/Electroscape/Tools/usb_stick/prep_usb_gui.py
+Icon=/home/2cp/Electroscape/Tools/usb_stick/usb_prep.png
+Terminal=false
+Categories=Utility;
+StartupWMClass=Usb_prep

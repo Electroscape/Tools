@@ -30,6 +30,8 @@ from pathlib import Path
 # ---------------------------------------------------------------- settings
 PRESET_LABELS = ["usb_boot", "elancell", "rachel"]   # game stages 1, 2, 3
 OTHER = "Other…"
+SELECT = "Select name…"
+ENTRY_HINT = f"Choose {OTHER} to type your own"
 LOG_LINES = 500                 # the activity list in the window keeps this many lines
 LARGE_DISK = 256 * 10**9        # from this size on, the confirmation warns extra
 TEST_POINTS = 32                # places written and read back in the quick test
@@ -642,8 +644,10 @@ def scan():
 
 
 # ---------------------------------------------------------------- window
+TAG = "#dcebf1"
 BG, CARD, TEXT, MUTED, LINE = "#eef1f4", "#ffffff", "#1b2733", "#5f6f7f", "#d5dce3"
 ACCENT, GREEN, AMBER, RED = "#12688a", "#1d7a46", "#9a5b00", "#b3261e"
+SPINNER = "◐◓◑◒"
 MARKS = {"wait": ("○", MUTED), "run": ("▸", ACCENT), "ok": ("✓", GREEN),
          "warn": ("!", AMBER), "fail": ("✗", RED)}
 LOG_STYLE = {"info": ("INFO", MUTED), "plug": ("PLUGGED IN", ACCENT), "gone": ("REMOVED", ACCENT),
@@ -660,6 +664,8 @@ class App:
         self.busy = False
         self.scanning, self.scan_started = False, 0.0
         self.names: dict = {}
+        self.typed = ""                              # free text, kept while a preset is shown
+        self.running, self.run_started, self.frame = "", 0.0, 0
         self.known_leftovers: set = set()
         self.build(tk, ttk, font)
         self.refresh()
@@ -692,6 +698,8 @@ class App:
         style.map("Go.TButton", background=[("disabled", LINE), ("active", "#0d5270")],
                   foreground=[("disabled", MUTED)], bordercolor=[("disabled", LINE)])
         style.configure("Small.TButton", padding=4)
+        style.configure("Run.Horizontal.TProgressbar", thickness=6, troughcolor=BG, background=ACCENT,
+                        bordercolor=CARD, lightcolor=ACCENT, darkcolor=ACCENT)
 
         def label(parent, text="", color=TEXT, **kw):
             return tk.Label(parent, text=text, fg=color, bg=parent["bg"], anchor="w",
@@ -730,6 +738,11 @@ class App:
         self.disk_box = ttk.Combobox(left, state="disabled")
         self.disk_box.pack(fill="x", pady=(0, 8))
         self.disk_box.bind("<<ComboboxSelected>>", self.on_select)
+        tag = tk.Frame(left, bg=TAG, padx=12, pady=6)
+        tag.pack(fill="x", pady=(0, 8))
+        label(tag, "Current name", MUTED).pack(fill="x")
+        self.name_big = label(tag, font=(family, 22, "bold"))
+        self.name_big.pack(fill="x")
         grid = tk.Frame(left, bg=CARD)
         grid.pack(fill="x")
         grid.columnconfigure(1, weight=1)
@@ -744,13 +757,13 @@ class App:
         # right: name, button, progress
         right = card(body, "New name")
         right.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        self.preset = tk.StringVar(value=PRESET_LABELS[0])
+        self.preset = tk.StringVar(value=SELECT)
         self.preset_box = ttk.Combobox(right, state="readonly", textvariable=self.preset,
                                        values=PRESET_LABELS + [OTHER])
         self.preset_box.pack(fill="x")
         self.preset_box.bind("<<ComboboxSelected>>", self.on_preset)
-        self.custom = tk.StringVar()
-        self.custom.trace_add("write", lambda *_: self.refresh())
+        self.custom = tk.StringVar(value=ENTRY_HINT)
+        self.custom.trace_add("write", lambda *_: self.on_text())
         self.entry = ttk.Entry(right, textvariable=self.custom, state="disabled")
         self.entry.pack(fill="x", pady=(6, 0))
         self.entry.bind("<Return>", lambda _e: self.start_format())
@@ -758,7 +771,9 @@ class App:
         self.name_note.pack(fill="x", pady=(2, 4))
         self.go = ttk.Button(right, text="Erase and format", style="Go.TButton",
                              command=self.start_format)
-        self.go.pack(fill="x", pady=(0, 8))
+        self.go.pack(fill="x", pady=(0, 6))
+        self.bar = ttk.Progressbar(right, mode="determinate", style="Run.Horizontal.TProgressbar")
+        self.bar.pack(fill="x", pady=(0, 6))
         self.rows = {}
         for key, title in STEPS:
             row = tk.Frame(right, bg=CARD)
@@ -793,6 +808,10 @@ class App:
         body.bind("<Configure>", rewrap)
 
     def set_step(self, key, state, info=""):
+        if state == "run":
+            self.running, self.run_started = key, time.monotonic()
+        elif key == self.running:
+            self.running = ""
         mark, text, title = self.rows[key]
         symbol, color = MARKS[state]
         mark.configure(text=symbol, fg=color)
@@ -802,6 +821,17 @@ class App:
     def reset_steps(self):
         for key, _ in STEPS:
             self.set_step(key, "wait")
+
+    def animate(self):
+        """Spinner and running time on the active step, so a slow step does not look frozen."""
+        if not self.busy or not self.running:
+            return
+        self.frame += 1
+        mark, text, title = self.rows[self.running]
+        seconds = int(time.monotonic() - self.run_started)
+        mark.configure(text=SPINNER[self.frame % len(SPINNER)], fg=ACCENT)
+        text.configure(text=f"{title} – {seconds} s", fg=ACCENT)
+        self.show_banner(f"Working: {title}, {seconds} s. Do not unplug the stick.", ACCENT)
 
     def show_banner(self, text, color=MUTED):
         self.banner_text.configure(text=text, fg=color)
@@ -838,8 +868,10 @@ class App:
                 self.log("gone", self.disk_title(d) + name)
                 self.names.pop(key, None)
         for key, d in after.items():
-            name = ", ".join(p["label"] for p in d["partitions"] if p["label"])
+            name = self.disk_name(d)
             if key not in before:
+                self.reset_steps()                   # marks of the previous stick are history
+                self.show_banner("")
                 self.log("plug", self.disk_title(d) + (f", name '{name}'" if name else ""))
                 if d["problem"]:
                     self.log("fail", d["problem"])
@@ -849,12 +881,20 @@ class App:
 
     # --- name
     def chosen_label(self):
-        return self.custom.get() if self.preset.get() == OTHER else self.preset.get()
+        choice = self.preset.get()
+        return self.custom.get() if choice == OTHER else "" if choice == SELECT else choice
+
+    def on_text(self):
+        if self.preset.get() == OTHER:
+            self.typed = self.custom.get()
+        self.refresh()
 
     def on_preset(self, _event=None):
         self.preset_box.selection_clear()
+        choice = self.preset.get()
+        self.custom.set(self.typed if choice == OTHER else choice)     # field follows the list
         self.refresh()
-        if self.preset.get() == OTHER:
+        if choice == OTHER:
             self.entry.focus_set()
 
     # --- stick
@@ -868,6 +908,10 @@ class App:
     @staticmethod
     def disk_id(disk):
         return disk and (disk["path"], disk["plug_id"], disk["serial"], disk["size"])
+
+    @staticmethod
+    def disk_name(d):
+        return ", ".join(p["label"] for p in d["partitions"] if p["label"])
 
     @staticmethod
     def disk_title(d):
@@ -913,9 +957,13 @@ class App:
     def refresh(self):
         """Bring all widgets in line with the current state."""
         d = self.selected
-        self.disk_box.configure(values=[self.disk_title(x) for x in self.disks])
+        titles = [f"{self.disk_name(x) or 'no name'}  ·  {self.disk_title(x)}" for x in self.disks]
+        self.disk_box.configure(values=titles)
+        name = self.disk_name(d) if d else ""
+        self.name_big.configure(text=name or ("no name" if d else "–"),
+                                fg=ACCENT if name else MUTED)
         if d:
-            self.disk_box.set(self.disk_title(d))
+            self.disk_box.set(f"{name or 'no name'}  ·  {self.disk_title(d)}")
         else:
             self.disk_box.set("Select a stick…" if self.disks else "No USB stick connected")
         self.disk_box.configure(state="readonly" if self.disks and not self.busy else "disabled")
@@ -926,8 +974,6 @@ class App:
             contents = []
             for p in d["partitions"]:
                 line = f"{p['fstype'] or 'no file system'}, {human(p['size'])}"
-                if p["label"]:
-                    line = f"'{p['label']}': " + line
                 if p["used"] is not None:
                     line += f", {human(p['used'])} used"
                 contents.append(line)
@@ -953,7 +999,11 @@ class App:
         self.preset_box.configure(state="disabled" if self.busy else "readonly")
         self.entry.configure(state="normal" if other and not self.busy else "disabled")
         problem = validate_label(self.chosen_label())
-        self.name_note.configure(text=problem or "", fg=MUTED if not self.custom.get() else RED)
+        if not other:
+            hint, color = f"For any other name choose {OTHER} in the list.", MUTED
+        else:
+            hint, color = problem or "", RED if self.custom.get() else MUTED
+        self.name_note.configure(text=hint, fg=color)
         ready = d is not None and not d["problem"] and not problem and not self.busy
         self.go.configure(state="normal" if ready else "disabled",
                           text="Working, do not unplug…" if self.busy else "Erase and format")
@@ -986,6 +1036,7 @@ class App:
         elif self.scanning and since > 15 and not self.busy:
             self.set_note("Reading the disks takes unusually long. A connected stick may be broken.")
             self.refresh()
+        self.animate()
         self.root.after(150, self.tick)
 
     def handle(self, event):
@@ -1004,6 +1055,8 @@ class App:
 
     def launch(self, request):
         self.busy = True
+        self.bar.configure(mode="indeterminate")
+        self.bar.start(15)
         self.refresh()
         threading.Thread(target=call_worker, args=(request, self.events.put), daemon=True).start()
 
@@ -1031,7 +1084,9 @@ class App:
                          "paths": [x["path"] for x in self.leftovers if x["kind"] != "files"]})
 
     def finished(self, event):
-        self.busy = False
+        self.busy, self.running = False, ""
+        self.bar.stop()
+        self.bar.configure(mode="determinate", value=0)
         report = event["report"]
         for text in report["warnings"]:
             self.log("warn", text)
@@ -1068,9 +1123,13 @@ def main():
         sys.exit("Python's window toolkit is missing. Install it once with:\n"
                  "  sudo apt install python3-tk")
     try:
-        root = tk.Tk()
+        root = tk.Tk(className="usb_prep")
     except tk.TclError as e:
         sys.exit(f"No desktop available for the window: {e}")
+    try:
+        root.iconphoto(True, tk.PhotoImage(file=str(Path(__file__).resolve().with_name("usb_prep.png"))))
+    except tk.TclError:
+        pass                                         # works without the icon file too
     App(root, tk, ttk, messagebox, font)
     root.mainloop()
 
