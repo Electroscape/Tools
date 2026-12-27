@@ -2,32 +2,38 @@ import tkinter as tk
 from tkinter import ttk
 import ttkbootstrap as tb
 import json
+import math
+import time
+from pathlib import Path
 
-
+COLORS = {"ok": "#00bc8c", "warn": "#f39c12", "error": "#e74c3c", "info": "#ffffff"}
+RING_COLOR = "#5dade2"
+ICONS = {"ok": "✔", "warn": "!", "error": "✖", "info": "•"}
 
 # Global reference to the overlay so we can cancel it later
 _overlay_window = None
+_overlay = {}  # widgets of the overlay that change later
 
-def show_overlay(cancel_state, on_cancel=None):
+def show_overlay(cancel_state, title, data=None, card_type=None, timeout=30):
     global _overlay_window
 
-    if _overlay_window is not None:
-        return  # Overlay already active
+    close_overlay()  # in case an old one is still open
 
     cancel_state["cancelled_by_user"] = False  # Reset the flag
 
     # Create overlay window
     _overlay_window = tk.Toplevel(app)
     _overlay_window.attributes("-topmost", True)
-    _overlay_window.attributes("-alpha", 0.3)  # Set transparency
+    _overlay_window.attributes("-alpha", 0.93)  # Set transparency
     _overlay_window.grab_set()
     _overlay_window.overrideredirect(True)
     _overlay_window.configure(bg='gray20')
 
     def sync_overlay(event=None):
         if _overlay_window:
+            top = status_frame.winfo_height()  # keep the status dot visible
             _overlay_window.geometry(
-                f"{app.winfo_width()}x{app.winfo_height()}+{app.winfo_rootx()}+{app.winfo_rooty()}"
+                f"{app.winfo_width()}x{app.winfo_height() - top}+{app.winfo_rootx()}+{app.winfo_rooty() + top}"
             )
 
     sync_overlay()
@@ -37,35 +43,112 @@ def show_overlay(cancel_state, on_cancel=None):
     frame = ttk.Frame(_overlay_window, padding=30)
     frame.place(relx=0.5, rely=0.5, anchor="center")
 
-    label = ttk.Label(frame, text="Please place card on reader", font=("Helvetica", 16))
+    title_label = ttk.Label(frame, text=title, font=("Helvetica", 20, "bold"))
+    title_label.pack(pady=(0, 10))
+
+    # Countdown ring: gray track, colored arc and the seconds in the middle
+    ring = tk.Canvas(frame, width=130, height=130)
+    ring.configure(highlightthickness=0)
+    ring.pack(pady=(0, 10))
+    ring.create_oval(10, 10, 120, 120, outline="#444444", width=6)
+    arc = ring.create_arc(10, 10, 120, 120, start=90, extent=359.9, style="arc",
+                          outline=RING_COLOR, width=6)
+    number = ring.create_text(65, 65, text=str(timeout), fill="#ffffff", font=("Helvetica", 32, "bold"))
+
+    info_label = ttk.Label(frame, text=format_info(data, card_type), font=("Courier", 14), wraplength=520)
+    info_label.pack(pady=(0, 10))
+
+    label = ttk.Label(frame, text="Please place card on reader", font=("Helvetica", 16), wraplength=520)
     label.pack(pady=(0, 10))
 
-    cancel_btn = ttk.Button(frame, text="Cancel", command=lambda: cancel_overlay(cancel_state, on_cancel))
+    cancel_btn = ttk.Button(frame, text="Cancel", command=lambda: cancel_overlay(cancel_state))
     cancel_btn.pack()
+
+    _overlay.update(title=title_label, info=info_label, label=label, button=cancel_btn,
+                    ring=ring, arc=arc, number=number, mode="countdown")
+    animate_ring(_overlay_window, time.monotonic(), timeout)
 
     app.update()  # <-- Ensures the overlay renders before the loop starts
 
 
-def cancel_overlay(cancel_state, on_cancel=None):
-    global _overlay_window
+def animate_ring(window, start, timeout):
+    """countdown: arc gets shorter, working: arc spins, done: stops"""
+    if _overlay_window is not window or _overlay["mode"] == "done":
+        return
+    ring, arc, number = _overlay["ring"], _overlay["arc"], _overlay["number"]
+    passed = time.monotonic() - start
+
+    if _overlay["mode"] == "countdown":
+        left = max(0, timeout - passed)
+        color = COLORS["error"] if left <= 5 else COLORS["warn"] if left <= 10 else RING_COLOR
+        ring.itemconfig(arc, extent=359.9 * left / timeout, outline=color)
+        ring.itemconfig(number, text=str(math.ceil(left)))
+    else:
+        ring.itemconfig(arc, start=(-passed * 300) % 360, extent=90, outline=COLORS["warn"])
+        ring.itemconfig(number, text="")
+    app.after(40, lambda: animate_ring(window, start, timeout))
+
+
+def cancel_overlay(cancel_state):
+    """Only for the Cancel button"""
     cancel_state["cancelled_by_user"] = True  # Set the flag to exit the loop
-    
+    close_overlay()
+
+
+def close_overlay():
+    global _overlay_window
     if _overlay_window is not None:
         _overlay_window.grab_release()
         _overlay_window.destroy()
         _overlay_window = None
 
-        if on_cancel:
-            on_cancel()
+
+def overlay_card_detected():
+    if _overlay_window is not None:
+        _overlay["mode"] = "working"
+        _overlay["label"].config(text="Card detected, keep it on the reader...")
+        _overlay["button"].config(state="disabled")  # too late to cancel
+
+
+def show_result(level, title, data=None, card_type=None, uid=None, detail=""):
+    """Same layout for success and failure, in the log and in the overlay"""
+    info = format_info(data, card_type, uid)
+    display_message(title, level)
+    for line in (info + "\n" + detail).splitlines():
+        if line:
+            display_message("    " + line, "data")
+
+    if _overlay_window is not None:
+        _overlay["mode"] = "done"
+        _overlay["ring"].itemconfig(_overlay["arc"], start=90, extent=359.9, outline=COLORS[level])
+        _overlay["ring"].itemconfig(_overlay["number"], text=ICONS[level], fill=COLORS[level])
+        _overlay["title"].config(text=title, foreground=COLORS[level])
+        _overlay["info"].config(text=info)
+        _overlay["label"].config(text=detail, foreground=COLORS[level])
+        _overlay["button"].config(text="Close", state="normal", command=close_overlay)
+        if level == "ok":  # success closes by itself, failures stay open
+            window = _overlay_window
+            app.after(2500, lambda: close_overlay() if _overlay_window is window else None)
+
+
+def format_info(data=None, card_type=None, uid=None):
+    lines = []
+    if data is not None:
+        lines.append(f"Data:      '{data}'")
+    if card_type:
+        lines.append(f"Card type: {card_type}")
+    if uid:
+        lines.append("UID:       " + ":".join(f"{b:02X}" for b in uid))
+    return "\n".join(lines)
 
 
 # Load configuration from cfg.json
 def load_config():
     try:
-        with open("cfg.json", "r") as file:
+        with open(Path(__file__).with_name("cfg.json"), "r") as file:
             return json.load(file)
     except FileNotFoundError:
-        raise("Configuration file not found.")
+        raise SystemExit("Configuration file cfg.json not found.")
 
 # Constants
 protocol_values = {
@@ -75,9 +158,12 @@ protocol_values = {
 } 
 
 # Functions
-def display_message(msg):
+def display_message(msg, level="info"):
+    if level != "data":
+        msg = f"{time.strftime('%H:%M:%S')} {ICONS[level]} {msg}"
+    print(msg, flush=True)
     read_area.config(state="normal")
-    read_area.insert("end", msg + "\n")
+    read_area.insert("end", msg + "\n", level)
     read_area.see("end")  # Scroll to the bottom
     read_area.config(state="disabled")
     app.update()
@@ -86,23 +172,13 @@ def clear_display():
     read_area.config(state="normal")
     read_area.delete("1.0", "end")
     read_area.config(state="disabled")
-    app.update()
-    
+
+def set_status(level, text):
+    """Dot at the top: ok = green, warn = orange, error = red"""
+    status_dot.itemconfig(dot, fill=COLORS[level])
+    status_label.config(text=text, foreground=COLORS[level])
+
 # Callback functions
-def read_nfc():
-    display_message("Read NFC content here.\nCard Type: X\nValue:XX")  # Replace with actual NFC read function
-
-def write_nfc():
-    content = write_text.get()
-    protocol = protocol_var.get()
-    protocol_name = [name for name, value in protocol_values.items() if value == protocol][0]
-    display_message(f"Writing to NFC: {content} with protocol {protocol_name}")
-    print(f"Writing to NFC: {content} with protocol {protocol_name}")  # Replace with actual NFC write function
-
-def init_nfc():
-    display_message("Init NFC...")
-    print("Init NFC...")  # Replace with actual NFC init function
-
 def clear_write_area():
     write_text.delete(0, tk.END)
     protocol_var.set(9)  # Reset to Auto
@@ -117,7 +193,9 @@ def set_write_values(content, protocol):
     protocol_var.set(protocol)
 
 def on_mousewheel(event):
-    canvas.yview_scroll(-1 * int(event.delta / 120), "units")
+    # Linux (Raspberry Pi) sends Button-4/5 instead of MouseWheel
+    up = event.num == 4 or event.delta > 0
+    canvas.yview_scroll(-1 if up else 1, "units")
 
 def set_btns_to_default(default_btns: dict):
     for btn_name, btn_config in default_btns.items():
@@ -130,14 +208,27 @@ config_data = load_config()
 # Initialize main application
 app = tb.Window(themename="darkly")
 app.title("NFC GUI")
-app.geometry("700x700")
+app.geometry("700x780")
 app.resizable(False, False)
+
+# NFC status dot
+status_frame = ttk.Frame(app, padding=(15, 8))
+status_frame.pack(fill="x")
+status_dot = tk.Canvas(status_frame, width=20, height=20)
+status_dot.configure(highlightthickness=0)
+status_dot.pack(side="left", padx=(0, 8))
+dot = status_dot.create_oval(2, 2, 18, 18, fill=COLORS["warn"], outline="")
+status_label = ttk.Label(status_frame, text="Connecting to NFC...", font=("Helvetica", 12, "bold"))
+status_label.pack(side="left")
 
 # Read Area
 read_frame = ttk.LabelFrame(app, text="Read Area", padding=10)
 read_frame.pack(fill="x", padx=10, pady=5)
-read_area = tk.Text(read_frame, height=6, wrap="word", state="disabled")
+read_area = tk.Text(read_frame, height=9, wrap="word", state="disabled")
 read_area.pack(fill="x", padx=5, pady=5)
+for level_name, color in COLORS.items():
+    read_area.tag_configure(level_name, foreground=color)
+read_area.tag_configure("data", foreground="#ffe08a", font=("Courier", 11, "bold"))
 
 # Write Text Area with Clear Button and Protocol Selection
 write_frame = ttk.LabelFrame(app, text="Write Text", padding=10)
@@ -164,9 +255,9 @@ button_frame = ttk.Frame(app, padding=10)
 button_frame.pack(fill="x", padx=10, pady=5)
 
 action_btns = {
-    "init": ttk.Button(button_frame, text="Init NFC", style="danger.TButton", command=init_nfc),
-    "read": ttk.Button(button_frame, text="Read", style="primary.TButton", command=read_nfc),
-    "write": ttk.Button(button_frame, text="Write", style="success.TButton", command=write_nfc)
+    "init": ttk.Button(button_frame, text="Init NFC", style="danger.TButton"),
+    "read": ttk.Button(button_frame, text="Read", style="primary.TButton"),
+    "write": ttk.Button(button_frame, text="Write", style="success.TButton")
 }
 
 for button in action_btns.values():
@@ -192,7 +283,8 @@ canvas.pack(side="left", fill="both", expand=True, padx=(0, 15))  # Add margin f
 scrollbar.pack(side="right", fill="y")
 
 # Bind mouse wheel scrolling
-canvas.bind_all("<MouseWheel>", on_mousewheel)
+for wheel_event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+    canvas.bind_all(wheel_event, on_mousewheel)
 
 # Dynamic Room Buttons
 for room_name, room_data in config_data["rooms"].items():
